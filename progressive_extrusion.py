@@ -5,15 +5,18 @@
 
 Select one or more faces, or groups containing faces, then build a stepped
 extrusion. Each row defines one loop: its incremental height, its taper
-and its rotation relative to the original selection. The taper is an edge
-offset by default: every boundary edge moves parallel to itself by the
-same signed distance, negative insetting and positive outsetting, so an
-L-shaped footprint tapers like a roof instead of shrinking about a
-centroid. A centroid scale taper remains available as an option. An
-initial offset or scale controls the starting reference loop. Each step
-is entered either by its incremental height or by its wall angle, the
-slope of the step walls to the footprint plane: at 45 degrees the height
-equals the edge offset change, and a negative angle extrudes downward.
+and its rotation. The taper is an edge offset by default: every boundary
+edge moves parallel to itself by the same signed distance, negative
+insetting and positive outsetting, so an L-shaped footprint tapers like
+a roof instead of shrinking about a centroid. The offset entered for a
+step is incremental, measured from the previous loop, so step offsets
+accumulate on top of the initial offset, which controls the starting
+reference loop: steps of -2 and -0.725 reach a cumulative offset of
+-2.725, never back outward. A centroid scale taper, measured from the
+original selection, remains available as an option. Each step is entered
+either by its incremental height or by its wall angle, the slope of the
+step walls to the footprint plane: at 45 degrees the height equals the
+step offset magnitude, and a negative angle extrudes downward.
 """
 from __future__ import annotations
 
@@ -1843,54 +1846,69 @@ def _scale_reference_radius(faces) -> float:
 
 def _resolve_step_heights(steps, initial_value: float, taper_mode: str,
                           input_mode: str, scale_reference_radius=None):
-    """Return steps as (height, taper, rotation) triples.
+    """Return steps as (height, taper, rotation) triples for the builders.
+
+    Offset steps are entered incrementally: each value is the signed
+    edge movement from the previous loop, and the resolved taper is the
+    cumulative offset from the original selection, starting from the
+    initial offset. Steps of -2 then -0.725 therefore resolve to
+    cumulative offsets -2 and -2.725, so a second inset can never jump
+    back outward. Scale steps stay absolute percentages of the original
+    selection, as before.
 
     In height input mode the first value already is the incremental
     height. In angle input mode it is the wall slope angle in degrees
     to the footprint plane, and the height is the horizontal run of
-    the step times tan(angle): for offset taper the run is the offset
-    change from the previous loop, so 45 degrees rises exactly as far
-    as the edges move, insetting or outsetting alike. A negative angle
+    the step times tan(angle): for offset taper the run is the step
+    offset magnitude, so 45 degrees rises exactly as far as the edges
+    move in that step, insetting or outsetting alike. A negative angle
     gives a negative height, extruding downward. Zero degrees is a
     flat ledge. Ninety degrees is a vertical wall, which no offset
     change can express, so it is rejected instead of dividing by zero.
     """
-    if input_mode != "angle":
-        return [(float(value), float(taper), float(rotation))
-                for value, taper, rotation in steps]
     resolved = []
+    cumulative_offset = float(initial_value)
     previous_taper = float(initial_value)
     for index, (value, taper, rotation) in enumerate(steps):
-        angle = float(value)
         taper = float(taper)
-        if not math.isfinite(angle) or abs(angle) > 90.0:
-            raise ValueError(
-                f"Step {index + 1}: wall angle must be between "
-                "-90 and 90 degrees.")
         if taper_mode == "offset":
-            run = abs(taper - previous_taper)
+            step_offset = taper
+            cumulative_offset += step_offset
+            resolved_taper = cumulative_offset
+            run = abs(step_offset)
         else:
-            if not scale_reference_radius or scale_reference_radius <= EPSILON:
+            resolved_taper = taper
+            run = None
+            if input_mode == "angle":
+                if (not scale_reference_radius
+                        or scale_reference_radius <= EPSILON):
+                    raise ValueError(
+                        "Wall angle in scale mode needs a selection with "
+                        "usable face vertices.")
+                run = (abs(taper - previous_taper) / 100.0
+                       * float(scale_reference_radius))
+        if input_mode != "angle":
+            height = float(value)
+        else:
+            angle = float(value)
+            if not math.isfinite(angle) or abs(angle) > 90.0:
                 raise ValueError(
-                    "Wall angle in scale mode needs a selection with "
-                    "usable face vertices.")
-            run = (abs(taper - previous_taper) / 100.0
-                   * float(scale_reference_radius))
-        if abs(abs(angle) - 90.0) <= 1e-9:
-            if run > EPSILON:
+                    f"Step {index + 1}: wall angle must be between "
+                    "-90 and 90 degrees.")
+            if abs(abs(angle) - 90.0) <= 1e-9:
+                if run > EPSILON:
+                    raise ValueError(
+                        f"Step {index + 1}: a 90 degree wall is vertical "
+                        "and cannot also change the taper. Use an angle "
+                        "below 90, or height input for this step.")
                 raise ValueError(
-                    f"Step {index + 1}: a 90 degree wall is vertical "
-                    "and cannot also change the taper. Use an angle "
-                    "below 90, or height input for this step.")
-            raise ValueError(
-                f"Step {index + 1}: a 90 degree wall with no taper "
-                "change does not define a height. Use height input "
-                "for a vertical step.")
-        height = run * math.tan(math.radians(angle))
-        resolved.append((height, taper, float(rotation)))
+                    f"Step {index + 1}: a 90 degree wall with no taper "
+                    "change does not define a height. Use height input "
+                    "for a vertical step.")
+            height = run * math.tan(math.radians(angle))
+        resolved.append((height, resolved_taper, float(rotation)))
         previous_taper = taper
     return resolved
-
 
 def _run(app, direction_mode: str, steps, rotation_subdivisions: int,
          initial_value: float = 0.0, taper_mode: str = "offset",
@@ -1943,9 +1961,11 @@ def _run(app, direction_mode: str, steps, rotation_subdivisions: int,
             loop_count += max(0, int(rotation_subdivisions))
         previous_rotation = rotation
     total_height = sum(height for height, _taper, _rotation in steps)
-    app.viewport.flash_status(
-        f"Progressive extrusion created: {loop_count} loop(s), "
-        f"total height {total_height:.4g}.", 5000)
+    status = (f"Progressive extrusion created: {loop_count} loop(s), "
+              f"total height {total_height:.4g}")
+    if taper_mode == "offset" and steps:
+        status += f", cumulative offset {steps[-1][1]:.4g}"
+    app.viewport.flash_status(status + ".", 5000)
     return loop_count
 
 
@@ -1962,11 +1982,11 @@ class ProgressiveExtrusionPanel:
 
         intro = QLabel(
             "Extrude selected faces through a sequence of configurable loops. "
-            "Each step is entered by incremental height or by wall angle; "
-            "step taper and rotation are measured from the original "
-            "selection. Offset taper moves every "
-            "edge parallel to itself by the same distance, negative "
-            "insetting and positive outsetting. The initial value controls "
+            "Each step is entered by incremental height or by wall angle. "
+            "Offset taper moves every edge parallel to itself by the same "
+            "distance, negative insetting and positive outsetting, and "
+            "the offset of each step is incremental from the previous "
+            "loop, so step offsets accumulate. The initial value controls "
             "the starting loop.")
         intro.setWordWrap(True)
         root.addWidget(intro)
@@ -1988,8 +2008,10 @@ class ProgressiveExtrusionPanel:
         self.taper_mode_combo.addItem("Scale (% of original)", "scale")
         self.taper_mode_combo.setToolTip(
             "Offset moves every boundary edge parallel to itself by the "
-            "same signed distance, so the footprint tapers like a roof. "
-            "Scale shrinks or grows the footprint about its centroid.")
+            "same signed distance, so the footprint tapers like a roof; "
+            "each step offset is incremental from the previous loop and "
+            "step offsets accumulate. Scale shrinks or grows the "
+            "footprint about its centroid.")
         self._taper_mode = "offset"
         self._input_mode = "height"
         self._initial_values = {"offset": 0.0, "scale": 100.0}
@@ -1997,8 +2019,7 @@ class ProgressiveExtrusionPanel:
         # switching modes never rewrites what the user typed.
         self._step_values = {
             ("offset", "height"): [(1.0, 0.0, 0.0)] * 3,
-            ("offset", "angle"): [(45.0, -1.0, 0.0), (45.0, -2.0, 0.0),
-                                  (45.0, -3.0, 0.0)],
+            ("offset", "angle"): [(45.0, -1.0, 0.0)] * 3,
             ("scale", "height"): [(1.0, 100.0, 0.0)] * 3,
             ("scale", "angle"): [(45.0, 75.0, 0.0), (45.0, 50.0, 0.0),
                                  (45.0, 25.0, 0.0)],
@@ -2011,8 +2032,9 @@ class ProgressiveExtrusionPanel:
             "Height enters each step's incremental height directly. "
             "Wall angle enters the slope of the step walls to the "
             "footprint plane instead, and the height follows from the "
-            "taper change: at 45 degrees the step rises exactly as far "
-            "as the edges move, insetting or outsetting alike. A "
+            "step taper change: at 45 degrees the step rises exactly as "
+            "far as the edges move in that step, insetting or outsetting "
+            "alike. A "
             "negative angle extrudes downward, 0 degrees is a flat "
             "ledge, and 90 degrees is vertical, so it needs height "
             "input. In scale mode the angle is the mean wall slope, "
@@ -2022,8 +2044,9 @@ class ProgressiveExtrusionPanel:
         self.initial_spin = self._spin(0.0, -1_000_000.0, 1_000_000.0, 4, 0.05)
         self.initial_spin.setToolTip(
             "Offset the original face/group before the first extrusion "
-            "step. Step offset values remain relative to the original "
-            "selection.")
+            "step; this is the starting loop. Each step offset is then "
+            "incremental from the previous loop and accumulates on top "
+            "of this initial offset.")
         form.addRow(self.initial_label, self.initial_spin)
         self.taper_mode_combo.currentIndexChanged.connect(self._mode_changed)
         self.step_input_combo.currentIndexChanged.connect(
@@ -2041,19 +2064,22 @@ class ProgressiveExtrusionPanel:
 
         self.steps_table = QTableWidget(0, 3)
         self.steps_table.setHorizontalHeaderLabels([
-            "Height per step", "Offset from original", "Rotation (deg)"])
+            "Height per step", "Offset per step", "Rotation (deg)"])
         self.steps_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch)
         self.steps_table.verticalHeader().setVisible(True)
         self.steps_table.setToolTip(
-            "Each row creates one loop. Heights accumulate. Taper and "
-            "rotation are absolute values relative to the original selected "
-            "faces; the initial value affects only the starting loop. "
-            "Offset is the signed distance every edge moves parallel to "
-            "itself: negative insets, positive outsets. In wall angle "
+            "Each row creates one loop. Heights accumulate, and so do "
+            "step offsets: Offset per step is the signed distance every "
+            "edge moves parallel to itself in that step, measured from "
+            "the previous loop, negative insetting and positive "
+            "outsetting. Steps of -2 and -0.725 reach a cumulative "
+            "offset of -2.725 from the original faces, on top of the "
+            "initial offset. Scale and rotation remain absolute values "
+            "relative to the original selected faces. In wall angle "
             "input the first column is the slope angle of the step "
-            "walls, and each height is the taper change from the "
-            "previous loop times tan(angle).")
+            "walls, and each height is the step offset magnitude "
+            "times tan(angle).")
         root.addWidget(self.steps_table)
 
         row_buttons = QHBoxLayout()
@@ -2115,7 +2141,7 @@ class ProgressiveExtrusionPanel:
     def _headers(self):
         value_header = ("Wall angle (deg)" if self._input_mode == "angle"
                         else "Height per step")
-        taper_header = ("Offset from original"
+        taper_header = ("Offset per step"
                         if self._taper_mode == "offset"
                         else "Scale (% of original)")
         return [value_header, taper_header, "Rotation (deg)"]
@@ -2153,8 +2179,9 @@ class ProgressiveExtrusionPanel:
             self.initial_spin.setSingleStep(0.05)
             self.initial_spin.setToolTip(
                 "Offset the original face/group before the first extrusion "
-                "step. Step offset values remain relative to the original "
-                "selection.")
+                "step; this is the starting loop. Each step offset is then "
+                "incremental from the previous loop and accumulates on top "
+                "of this initial offset.")
         else:
             self.initial_label.setText("Initial reference scale (%)")
             self.initial_spin.setRange(0.0, 100_000.0)
@@ -2172,7 +2199,12 @@ class ProgressiveExtrusionPanel:
         if value is None:
             value = 45.0 if self._input_mode == "angle" else 1.0
         if taper is None:
-            taper = 0.0 if self._taper_mode == "offset" else 100.0
+            if self._taper_mode == "offset":
+                # A new angle step needs a nonzero run to define its
+                # height; a new height step starts vertical.
+                taper = -1.0 if self._input_mode == "angle" else 0.0
+            else:
+                taper = 100.0
         row = self.steps_table.rowCount()
         self.steps_table.insertRow(row)
         self.steps_table.setVerticalHeaderItem(
